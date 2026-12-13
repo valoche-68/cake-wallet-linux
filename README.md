@@ -40,7 +40,7 @@ cd Cake_Wallet_v*_Linux
 
 Because Cake Wallet is a non-custodial cryptocurrency wallet, build transparency is paramount:
 
-1. **Zero wallet source code changes**: Every release is compiled directly from the exact, unaltered official tag of [`cake-tech/cake_wallet`](https://github.com/cake-tech/cake_wallet/releases). Each tag on this fork points to the exact upstream commit SHA.
+1. **Zero wallet source code changes**: Every release is compiled directly from the exact, unaltered official tag of [`cake-tech/cake_wallet`](https://github.com/cake-tech/cake_wallet/releases), with the exact upstream commit SHA and public CI build log linked in every release. *(When upstream modifies `.github/workflows/*`, the release tag on this fork points to the `linux-releases` build commit since GitHub's `GITHUB_TOKEN` cannot push upstream workflow files.)*
 2. **Official build toolchain**: Builds use Cake Tech's own official Docker builder image and prebuilt native dependencies (`monero`, `wownero`, `zcash`, `mwebd`, `reown`, `torch`) from `ghcr.io/cake-tech/cake_wallet`.
 3. **Public CI & Checksums**: Every release links to its public GitHub Actions build log and ships a `SHA256SUMS` file.
 4. **Minimal Linux packaging fixes only** (visible in [`scripts/build-linux.sh`](scripts/build-linux.sh)):

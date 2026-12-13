@@ -41,7 +41,13 @@ jobs:
         run: |
           for branch in dev main; do
             echo "Syncing branch '${branch}' with cake-tech/cake_wallet..."
-            gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch="${branch}" || echo "Skipped/already synced: ${branch}"
+            if OUTPUT="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch="${branch}" 2>&1)"; then
+              echo "Synced '${branch}': ${OUTPUT}"
+            elif echo "${OUTPUT}" | grep -qi "workflows.*permission"; then
+              echo "Notice: skipped syncing '${branch}' because upstream modified .github/workflows/* (GITHUB_TOKEN cannot write workflow files). Build still checks out upstream tag directly."
+            else
+              echo "Skipped/already up to date (${branch}): ${OUTPUT}"
+            fi
           done
 
       - name: Check latest official cake-tech/cake_wallet release
@@ -134,30 +140,29 @@ jobs:
           chmod +x ./scripts/build-linux.sh
           ./scripts/build-linux.sh "${{ needs.check-upstream.outputs.tag }}" "$PWD/dist"
 
-      - name: Mirror exact upstream tag to fork
+      - name: Ensure release tag exists on fork
+        id: ensure_tag
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.check-upstream.outputs.tag }}
         run: |
           set -euo pipefail
           UPSTREAM_SHA="$(jq -r '.upstream_commit' dist/build-metadata.json)"
-          echo "Ensuring tag ${TAG} on ${GITHUB_REPOSITORY} points to official upstream commit ${UPSTREAM_SHA}..."
+          echo "Checking tag ${TAG} on ${GITHUB_REPOSITORY} (upstream commit ${UPSTREAM_SHA})..."
           if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
             echo "Tag ${TAG} already exists on fork."
+            echo "tag_mode=existing" >> "$GITHUB_OUTPUT"
           elif gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
               -f ref="refs/tags/${TAG}" \
               -f sha="${UPSTREAM_SHA}" >/dev/null 2>&1; then
-            echo "Created tag ${TAG} -> ${UPSTREAM_SHA} via GitHub API."
+            echo "Created tag ${TAG} -> upstream commit ${UPSTREAM_SHA} via GitHub API."
+            echo "tag_mode=upstream" >> "$GITHUB_OUTPUT"
           else
-            echo "Commit not yet reachable via fork refs; syncing tag from upstream..."
-            SYNC_DIR="$(mktemp -d)"
-            git init -q "$SYNC_DIR"
-            git -C "$SYNC_DIR" remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-            git -C "$SYNC_DIR" remote add upstream "https://github.com/cake-tech/cake_wallet.git"
-            git -C "$SYNC_DIR" fetch -q origin main || true
-            git -C "$SYNC_DIR" fetch -q upstream "refs/tags/${TAG}:refs/tags/${TAG}"
-            git -C "$SYNC_DIR" push origin "refs/tags/${TAG}"
-            rm -rf "$SYNC_DIR"
+            # GITHUB_TOKEN cannot push commits that modify upstream .github/workflows/* files.
+            # Tag the exact linux-releases builder commit instead so release creation never fails.
+            echo "Upstream commit ${UPSTREAM_SHA} is not yet mirrored on fork (likely due to upstream .github/workflows/* changes)."
+            echo "Release ${TAG} will tag the linux-releases build commit (${GITHUB_SHA}) directly."
+            echo "tag_mode=builder" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Publish GitHub Release
@@ -166,6 +171,7 @@ jobs:
           TAG: ${{ needs.check-upstream.outputs.tag }}
           UPSTREAM_URL: ${{ needs.check-upstream.outputs.upstream_url }}
           PUBLISHED_AT: ${{ needs.check-upstream.outputs.upstream_published_at }}
+          TAG_MODE: ${{ steps.ensure_tag.outputs.tag_mode }}
         run: |
           set -euo pipefail
           UPSTREAM_COMMIT="$(jq -r '.upstream_commit' dist/build-metadata.json)"
@@ -198,6 +204,7 @@ jobs:
           ### Build Provenance
           - **Upstream release**: ${UPSTREAM_URL} (published ${PUBLISHED_AT})
           - **Upstream commit**: \`${UPSTREAM_COMMIT}\`
+          - **Build script commit**: \`${GITHUB_SHA}\` (\`linux-releases\`)
           - **Docker builder**: \`${BUILDER_IMAGE}\`
           - **Native deps cache**: \`${DEPS_IMAGE}\`
           - **Public CI log**: ${RUN_URL}
@@ -220,11 +227,16 @@ jobs:
               --notes-file release-notes.md \
               --repo "${GITHUB_REPOSITORY}"
           else
-            echo "Creating new release ${TAG}..."
+            echo "Creating new release ${TAG} (tag_mode=${TAG_MODE})..."
+            TARGET_ARGS=()
+            if [[ "${TAG_MODE}" == "builder" ]]; then
+              TARGET_ARGS+=(--target "${GITHUB_SHA}")
+            fi
             gh release create "${TAG}" \
               "dist/Cake_Wallet_${TAG}_Linux.flatpak" \
               "dist/Cake_Wallet_${TAG}_Linux.tar.xz" \
               "dist/SHA256SUMS" \
+              ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} \
               --title "Cake Wallet ${TAG} (Linux)" \
               --notes-file release-notes.md \
               --latest \
