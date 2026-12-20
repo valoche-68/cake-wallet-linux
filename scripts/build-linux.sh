@@ -158,6 +158,7 @@ docker run --rm -i --privileged \
   -w "$WORK_DIR" \
   "$BUILDER_IMAGE" bash -e << 'CONTAINER_EOF'
 set -euo pipefail
+export GIT_TERMINAL_PROMPT=0
 git config --global --add safe.directory '*'
 git config --global http.lowSpeedLimit 1000
 git config --global http.lowSpeedTime 60
@@ -165,6 +166,10 @@ git config --global http.postBuffer 524288000
 if [[ -n "${GITHUB_TOKEN:-}" ]]; then
   set +x
   git config --global url."https://x-access-token:${GITHUB_TOKEN}@github.com/".insteadOf "https://github.com/"
+fi
+if [[ -x ./scripts/patch_git_sources.sh ]]; then
+  echo "=== Running upstream scripts/patch_git_sources.sh ==="
+  ./scripts/patch_git_sources.sh
 fi
 
 cw_pub_get() {
@@ -260,8 +265,15 @@ print("Validated all 8 required internal crypto salts/keys in lib/.secrets.g.dar
 PYCHECK
 
 echo "=== Generating Dart models ==="
-sed -i 's/flutter pub get/cw_pub_get/g' ./model_generator.sh
-./model_generator.sh
+if grep -q 'getopts.*j:' ./model_generator.sh; then
+  JOBS="$(nproc 2>/dev/null || echo 4)"
+  echo "Using upstream parallel model_generator.sh (-j ${JOBS})"
+  sed -i 's/flutter pub get --offline || flutter pub get/cw_pub_get/g' ./model_generator.sh
+  ./model_generator.sh -j "${JOBS}"
+else
+  sed -i 's/flutter pub get/cw_pub_get/g' ./model_generator.sh
+  ./model_generator.sh
+fi
 
 echo "=== Generating localization ==="
 dart run tool/generate_localization.dart
@@ -271,8 +283,70 @@ if [[ -x ./compile_graphics.sh ]]; then
   ./compile_graphics.sh
 fi
 
+echo "=== Pre-warming Rust toolchains serially (prevents parallel rustup download races) ==="
+# 1) cargokit (used by sp_scanner, dnssec_proof, etc.) defaults to 'stable' and ignores numeric-only toolchains like 1.100.0.
+if ! rustup toolchain list 2>/dev/null | grep -qE '^stable(-|[[:space:]])'; then
+  echo "Installing 'stable' Rust toolchain serially for cargokit plugins..."
+  for attempt in 1 2 3; do
+    if rustup toolchain install stable --profile minimal --no-self-update && \
+       rustup target add --toolchain stable x86_64-unknown-linux-gnu; then
+      break
+    fi
+    if [[ "$attempt" -eq 3 ]]; then
+      echo "ERROR: Failed to install stable Rust toolchain after 3 attempts." >&2
+      exit 1
+    fi
+    rm -f /root/.rustup/downloads/*.partial || true
+    sleep 5
+  done
+fi
+
+# 2) Pre-warm any toolchain declared in cargokit.yaml (e.g. nightly/beta)
+mapfile -t CARGOKIT_CHANNELS < <(
+  find "$PWD" /root/.pub-cache -name 'cargokit.yaml' -type f -exec grep -hEo 'toolchain:[[:space:]]*(stable|beta|nightly)' {} + 2>/dev/null \
+    | awk '{print $2}' | sort -u
+)
+for ch in ${CARGOKIT_CHANNELS[@]+"${CARGOKIT_CHANNELS[@]}"}; do
+  if ! rustup toolchain list 2>/dev/null | grep -qE "^${ch}(-|[[:space:]])"; then
+    echo "Installing '${ch}' Rust toolchain serially (referenced in cargokit.yaml)..."
+    rustup toolchain install "$ch" --profile minimal --no-self-update
+    rustup target add --toolchain "$ch" x86_64-unknown-linux-gnu
+  fi
+done
+
+# 3) Pre-warm any rust-toolchain.toml / rust-toolchain (e.g. zkool2 1.99.0) serially
+mapfile -t RUST_TOOLCHAIN_FILES < <(
+  find "$PWD" /root/.pub-cache \( -name 'rust-toolchain.toml' -o -name 'rust-toolchain' \) -type f 2>/dev/null | sort -u
+)
+echo "Found ${#RUST_TOOLCHAIN_FILES[@]} rust-toolchain file(s)."
+declare -A SEEN_TOOLCHAIN_HASHES=()
+for tc_file in ${RUST_TOOLCHAIN_FILES[@]+"${RUST_TOOLCHAIN_FILES[@]}"}; do
+  tc_dir="$(dirname "$tc_file")"
+  tc_hash="$(sha256sum "$tc_file" | awk '{print $1}')"
+  if [[ -n "${SEEN_TOOLCHAIN_HASHES[$tc_hash]:-}" ]]; then
+    continue
+  fi
+  SEEN_TOOLCHAIN_HASHES[$tc_hash]=1
+  echo "Pre-warming Rust toolchain declared in: ${tc_file}"
+  cat "$tc_file" || true
+  for attempt in 1 2 3; do
+    if (cd "$tc_dir" && rustup show active-toolchain); then
+      break
+    fi
+    if [[ "$attempt" -eq 3 ]]; then
+      echo "ERROR: Failed to pre-install Rust toolchain for ${tc_file} after 3 attempts." >&2
+      exit 1
+    fi
+    echo "Retrying rustup toolchain install for ${tc_file} (attempt $((attempt + 1))/3)..."
+    rm -f /root/.rustup/downloads/*.partial || true
+    sleep 5
+  done
+done
+echo "Installed Rust toolchains:"
+rustup toolchain list || true
+
 echo "=== Building Flutter Linux release ==="
-flutter build linux --release
+timeout 45m flutter build linux --release
 
 BUNDLE_DIR="$PWD/build/linux/x64/release/bundle"
 for req in cake_wallet lib/libmonero_wallet2_api_c.so lib/libwownero_wallet2_api_c.so lib/libwarp_api_ffi.so; do
@@ -315,8 +389,13 @@ flatpak build-bundle export "${OUT_DIR}/Cake_Wallet_${TAG}_Linux.flatpak" com.ca
 echo "=== Verifying Flatpak bundle inside sandbox ==="
 flatpak install --system -y --noninteractive "${OUT_DIR}/Cake_Wallet_${TAG}_Linux.flatpak"
 echo "--- version.json ---"
-flatpak run --command=cat com.cakewallet.CakeWallet /app/cake_wallet/data/flutter_assets/version.json
-echo ""
+VERSION_JSON="$(flatpak run --command=cat com.cakewallet.CakeWallet /app/cake_wallet/data/flutter_assets/version.json)"
+echo "${VERSION_JSON}"
+BUILT_VERSION="$(echo "${VERSION_JSON}" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("version",""))')"
+EXPECTED_VERSION="${TAG#v}"
+if [[ "${BUILT_VERSION}" != "${EXPECTED_VERSION}" ]]; then
+  echo "WARNING: Built version (${BUILT_VERSION}) differs from tag (${EXPECTED_VERSION})." >&2
+fi
 echo "--- desktop entry ---"
 flatpak run --command=cat com.cakewallet.CakeWallet /app/share/applications/com.cakewallet.CakeWallet.desktop
 echo "--- shared library linkage check ---"
@@ -332,6 +411,15 @@ flatpak run --command=sh com.cakewallet.CakeWallet -c '
     if ldd "$f" | grep -i "not found"; then
       echo "ERROR: Missing shared library for $f" >&2
       exit 1
+    fi
+  done
+  for opt in /app/cake_wallet/lib/libsp_scanner.so /app/cake_wallet/lib/libdnssec_proof.so; do
+    if [[ -e "$opt" ]]; then
+      echo "Checking optional native lib $opt"
+      if ldd "$opt" | grep -i "not found"; then
+        echo "ERROR: Missing shared library for $opt" >&2
+        exit 1
+      fi
     fi
   done
   ls -lh /app/cake_wallet/lib/
